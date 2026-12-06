@@ -2,3 +2,21 @@
 .vs
 .vscode
 .env
+
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+crash.log
+crash.*.log
+# NOTE: .terraform.lock.hcl is deliberately NOT ignored. HashiCorp recommends
+# committing it so every run and every CI job resolves the same provider
+# versions and verified checksums.
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
