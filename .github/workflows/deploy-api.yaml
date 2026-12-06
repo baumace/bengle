@@ -32,8 +32,6 @@ jobs:
   build-and-push:
     runs-on: ubuntu-latest
     if: github.event_name == 'push'
-    outputs:
-      image: ${{ steps.meta.outputs.image }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -111,39 +109,68 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
+      # The image reference is recomputed here rather than read from
+      # needs.build-and-push.outputs. A job output is one more thing that can arrive
+      # empty, and an empty --image makes `az containerapp update` a *successful*
+      # no-op -- indistinguishable from a real deploy unless something checks.
+      # GITHUB_SHA is always present, so deriving the tag locally removes that
+      # failure mode entirely.
       - name: Deploy new image to Container App
         run: |
+          set -euo pipefail
+          IMAGE="docker.io/${IMAGE_REPO}:${GITHUB_SHA}"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+          BEFORE=$(az containerapp show -n "$CONTAINER_APP" -g "$RESOURCE_GROUP" \
+            --query "properties.latestRevisionName" -o tsv)
+          echo "BEFORE_REVISION=$BEFORE" >> "$GITHUB_ENV"
+          echo "revision before deploy: $BEFORE"
+
           az containerapp update \
             --name "$CONTAINER_APP" \
             --resource-group "$RESOURCE_GROUP" \
-            --image "${{ needs.build-and-push.outputs.image }}" \
+            --image "$IMAGE" \
             --output none
-          echo "Deployed ${{ needs.build-and-push.outputs.image }}"
+          echo "requested image: $IMAGE"
 
-      - name: Verify the new revision provisioned
+      # Asserts the deploy actually changed something. The previous version only
+      # checked that the latest revision was Provisioned, which passes trivially when
+      # no new revision was created -- it could not distinguish a deploy from a no-op,
+      # and reported success for a deploy that did nothing. Comparing both the revision
+      # name and the running image against what was requested is what makes a silent
+      # no-op fail the build instead of passing it.
+      - name: Verify a new revision was created with the requested image
         run: |
-          revision=$(az containerapp show \
-            --name "$CONTAINER_APP" \
-            --resource-group "$RESOURCE_GROUP" \
+          set -euo pipefail
+          AFTER=$(az containerapp show -n "$CONTAINER_APP" -g "$RESOURCE_GROUP" \
             --query "properties.latestRevisionName" -o tsv)
-          echo "Latest revision: $revision"
+          RUNNING=$(az containerapp show -n "$CONTAINER_APP" -g "$RESOURCE_GROUP" \
+            --query "properties.template.containers[0].image" -o tsv)
+          echo "revision after deploy: $AFTER"
+          echo "image after deploy:    $RUNNING"
 
-          # Poll rather than assume. `az containerapp update` returns once the control
-          # plane accepts the change, not once the revision is actually running.
+          if [ "$AFTER" = "$BEFORE_REVISION" ]; then
+            echo "::error::No new revision created -- still $AFTER. The update was a no-op."
+            exit 1
+          fi
+          if [ "$RUNNING" != "$IMAGE" ]; then
+            echo "::error::Running image is '$RUNNING' but '$IMAGE' was requested."
+            exit 1
+          fi
+
+          # az containerapp update returns when the control plane accepts the change,
+          # not when the revision is actually running.
           for attempt in $(seq 1 30); do
-            state=$(az containerapp revision show \
-              --name "$CONTAINER_APP" \
-              --resource-group "$RESOURCE_GROUP" \
-              --revision "$revision" \
-              --query "properties.provisioningState" -o tsv)
+            state=$(az containerapp revision show -n "$CONTAINER_APP" -g "$RESOURCE_GROUP" \
+              --revision "$AFTER" --query "properties.provisioningState" -o tsv)
             echo "attempt $attempt: $state"
             case "$state" in
-              Provisioned) echo "Revision provisioned."; exit 0 ;;
-              Failed|Degraded) echo "::error::Revision $revision ended in state $state"; exit 1 ;;
+              Provisioned) echo "Revision $AFTER provisioned."; exit 0 ;;
+              Failed|Degraded) echo "::error::Revision $AFTER ended in state $state"; exit 1 ;;
             esac
             sleep 10
           done
-          echo "::error::Revision $revision did not provision within 5 minutes"
+          echo "::error::Revision $AFTER did not provision within 5 minutes"
           exit 1
 
       # Smoke test against the real endpoint. This costs one cold start (~20s, since
