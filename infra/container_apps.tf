@@ -88,43 +88,60 @@ resource "azurerm_container_app" "api" {
         value = "https://${local.ui_fqdn}"
       }
 
-      # These three reproduce the TCP probes Azure injected when the app was created
-      # in the Portal. They are declared explicitly rather than left implicit so that
-      # importing this app produces a genuinely clean plan, and so that replacing them
-      # with real HTTP probes shows up as a reviewable diff.
+      # HTTP probes against the two health endpoints, replacing the TCP probes Azure
+      # injected when this app was created in the Portal. A TCP probe only proves
+      # something is listening: an API that is up but cannot authenticate to Cosmos
+      # passed all three TCP probes and then served 500s.
       #
-      # A TCP probe only proves something is listening on the port. An API that is up
-      # but cannot authenticate to Cosmos passes all three of these and then serves
-      # 500s -- which is exactly why Phase 2 moves these to HTTP probes against
-      # /healthz and /readyz.
+      # The three probes deliberately do NOT all point at the same endpoint.
+
+      # Liveness -> /healthz, which runs no dependency checks and returns 200 whenever
+      # the process can serve a request. It has to stay shallow: a liveness probe that
+      # depended on Cosmos would restart the container on every downstream blip,
+      # turning a transient problem into a crash loop that a restart cannot fix.
       liveness_probe {
-        transport               = "TCP"
+        transport               = "HTTP"
         port                    = 8080
-        initial_delay           = 0
+        path                    = "/healthz"
+        initial_delay           = 2
         interval_seconds        = 10
         timeout                 = 5
         failure_count_threshold = 3
       }
 
+      # Readiness -> /healthz as well, NOT /readyz, for a reason specific to this app:
+      # max_replicas is 1. A steady-state readiness probe that depended on Cosmos would
+      # pull the only replica out of rotation during a downstream blip and turn degraded
+      # service into a total outage. Gating ongoing traffic on a dependency you cannot
+      # fail over to is self-inflicted downtime.
       readiness_probe {
-        transport               = "TCP"
+        transport               = "HTTP"
         port                    = 8080
+        path                    = "/healthz"
         interval_seconds        = 5
         timeout                 = 5
         failure_count_threshold = 48
         success_count_threshold = 1
       }
 
-      # 240 failures at 1s intervals = a 4 minute budget for the app to come up.
-      # Generous on purpose: this app scales to zero, so a cold start has to pull the
-      # image onto a fresh node before the runtime even begins starting.
+      # Startup -> /readyz, the one place the Cosmos check belongs. Gating *initial*
+      # traffic on "can this replica actually reach its data" is exactly right, and
+      # unlike the other two it cannot cause a restart loop or remove a healthy replica.
+      #
+      # 48 failures at 5s = a 4 minute budget, generous because this app scales to zero
+      # and a cold start pulls the image onto a fresh node first. The 5s interval also
+      # matters: /readyz performs a Cosmos metadata read, so a 1s interval would mean
+      # polling a downstream dependency every second during startup for no benefit.
+      # timeout is 5s, above the 3s bound CosmosHealthCheck enforces internally, so the
+      # probe reads a real 503 rather than cutting the connection mid-answer.
       startup_probe {
-        transport               = "TCP"
+        transport               = "HTTP"
         port                    = 8080
-        initial_delay           = 1
-        interval_seconds        = 1
-        timeout                 = 3
-        failure_count_threshold = 240
+        path                    = "/readyz"
+        initial_delay           = 2
+        interval_seconds        = 5
+        timeout                 = 5
+        failure_count_threshold = 48
       }
     }
 
@@ -185,6 +202,39 @@ resource "azurerm_container_app" "ui" {
       image  = "docker.io/baumace/bengle-ui:latest"
       cpu    = 0.5
       memory = "1Gi"
+
+      # The UI had no probes at all. It is a static export served by `serve`, so there
+      # is no downstream to check and no asymmetry to design around -- a 200 on the
+      # document root is the whole health story. All three therefore point at "/".
+      liveness_probe {
+        transport               = "HTTP"
+        port                    = 3000
+        path                    = "/"
+        initial_delay           = 2
+        interval_seconds        = 10
+        timeout                 = 5
+        failure_count_threshold = 3
+      }
+
+      readiness_probe {
+        transport               = "HTTP"
+        port                    = 3000
+        path                    = "/"
+        interval_seconds        = 5
+        timeout                 = 5
+        failure_count_threshold = 48
+        success_count_threshold = 1
+      }
+
+      startup_probe {
+        transport               = "HTTP"
+        port                    = 3000
+        path                    = "/"
+        initial_delay           = 2
+        interval_seconds        = 5
+        timeout                 = 5
+        failure_count_threshold = 48
+      }
     }
 
     http_scale_rule {
