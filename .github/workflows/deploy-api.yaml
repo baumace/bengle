@@ -1,4 +1,4 @@
-name: Deploy API to Host Server
+name: Deploy API
 
 on:
   push:
@@ -12,13 +12,35 @@ on:
       - 'api/**'
       - '.github/workflows/deploy-api.yaml'
 
+# Default to read-only. The deploy job opts into id-token: write for OIDC, so no
+# other job in this file can mint an Azure token.
+permissions:
+  contents: read
+
+# Serialize deploys. cancel-in-progress stays false: cancelling a half-applied
+# `az containerapp update` is worse than letting it finish.
+concurrency:
+  group: deploy-api-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RESOURCE_GROUP: rg-bengle
+  CONTAINER_APP: ca-bengle-api
+  IMAGE_REPO: baumace/bengle-api
+
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
     if: github.event_name == 'push'
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Compute image reference
+        id: meta
+        run: echo "image=docker.io/${IMAGE_REPO}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -29,13 +51,27 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      # Tagged with the commit SHA as well as latest. The SHA tag is what the deploy
+      # actually references, for two reasons:
+      #
+      #  1. Container Apps dedupes revisions on a hash of the app template. Updating
+      #     to the same ":latest" string produces an identical template, so NO new
+      #     revision is created and the new code silently never goes live.
+      #  2. An immutable tag makes a revision traceable to one commit, and makes
+      #     rollback a matter of pointing at the previous SHA.
+      #
+      # :latest is still published so local `docker pull` and the Portal stay usable.
       - name: Build and push Docker image
         uses: docker/build-push-action@v5
         with:
           context: ./api/BengleApi
           file: ./api/BengleApi/Dockerfile
           push: true
-          tags: ${{ secrets.DOCKERHUB_USERNAME }}/bengle-api:latest
+          tags: |
+            ${{ steps.meta.outputs.image }}
+            docker.io/${{ env.IMAGE_REPO }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
   build-only:
     runs-on: ubuntu-latest
@@ -53,34 +89,81 @@ jobs:
           context: ./api/BengleApi
           file: ./api/BengleApi/Dockerfile
           push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
   deploy:
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     needs: build-and-push
     if: github.event_name == 'push'
+    permissions:
+      # Required for OIDC: lets the job request a short-lived GitHub identity token
+      # that Azure exchanges for an access token. No client secret exists to leak or
+      # rotate -- the trust is pinned to this repo and branch by the federated
+      # credential's subject claim.
+      id-token: write
+      contents: read
     steps:
-      - name: Pull latest Docker image
-        run: sudo docker pull ${{ secrets.DOCKERHUB_USERNAME }}/bengle-api:latest
+      - name: Log in to Azure via OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Stop existing container
-        run: sudo docker stop bengle-api || true
-
-      - name: Remove existing container
-        run: sudo docker rm bengle-api || true
-
-      - name: Prune unused images
-        run: sudo docker image prune -f
-
-      - name: Set environment variables
+      - name: Deploy new image to Container App
         run: |
-          echo "BWS_ACCESS_TOKEN=${{ secrets.BWS_ACCESS_TOKEN }}" >> $GITHUB_ENV
-          echo "BWS_SUPABASE_URL_UUID=${{ secrets.BWS_SUPABASE_URL_UUID }}" >> $GITHUB_ENV
-          echo "BWS_SUPABASE_KEY_UUID=${{ secrets.BWS_SUPABASE_KEY_UUID }}" >> $GITHUB_ENV
+          az containerapp update \
+            --name "$CONTAINER_APP" \
+            --resource-group "$RESOURCE_GROUP" \
+            --image "${{ needs.build-and-push.outputs.image }}" \
+            --output none
+          echo "Deployed ${{ needs.build-and-push.outputs.image }}"
 
-      - name: Run new container
+      - name: Verify the new revision provisioned
         run: |
-          sudo docker run -d --name bengle-api --restart always \
-            -p 8080:8080 \
-            -e SUPABASE_URL=$(bws --access-token $BWS_ACCESS_TOKEN secret get $BWS_SUPABASE_URL_UUID | jq -r '.value') \
-            -e SUPABASE_KEY=$(bws --access-token $BWS_ACCESS_TOKEN secret get $BWS_SUPABASE_KEY_UUID | jq -r '.value') \
-            ${{ secrets.DOCKERHUB_USERNAME }}/bengle-api:latest
+          revision=$(az containerapp show \
+            --name "$CONTAINER_APP" \
+            --resource-group "$RESOURCE_GROUP" \
+            --query "properties.latestRevisionName" -o tsv)
+          echo "Latest revision: $revision"
+
+          # Poll rather than assume. `az containerapp update` returns once the control
+          # plane accepts the change, not once the revision is actually running.
+          for attempt in $(seq 1 30); do
+            state=$(az containerapp revision show \
+              --name "$CONTAINER_APP" \
+              --resource-group "$RESOURCE_GROUP" \
+              --revision "$revision" \
+              --query "properties.provisioningState" -o tsv)
+            echo "attempt $attempt: $state"
+            case "$state" in
+              Provisioned) echo "Revision provisioned."; exit 0 ;;
+              Failed|Degraded) echo "::error::Revision $revision ended in state $state"; exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::Revision $revision did not provision within 5 minutes"
+          exit 1
+
+      # Smoke test against the real endpoint. This costs one cold start (~20s, since
+      # the app scales to zero), which is a cheap price for catching the class of
+      # failure that has actually bitten this deployment before: an env var typo or a
+      # missing Cosmos role assignment, where the container starts fine but cannot
+      # serve. /readyz returns 503 unless the managed identity can genuinely reach
+      # Cosmos, so it tests the wiring, not just the process.
+      - name: Smoke test /readyz
+        run: |
+          fqdn=$(az containerapp show \
+            --name "$CONTAINER_APP" \
+            --resource-group "$RESOURCE_GROUP" \
+            --query "properties.configuration.ingress.fqdn" -o tsv)
+
+          for attempt in $(seq 1 10); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "https://${fqdn}/readyz" || echo "000")
+            echo "attempt $attempt: HTTP $code"
+            [ "$code" = "200" ] && { echo "API is ready."; exit 0; }
+            sleep 15
+          done
+          echo "::error::/readyz never returned 200 -- the app started but cannot reach Cosmos"
+          exit 1
