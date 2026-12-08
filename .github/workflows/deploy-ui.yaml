@@ -44,10 +44,15 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # Reads the pinned version from package.json's packageManager field
-      # (pnpm@10.34.5) rather than taking a version here that could drift from it.
+      # Reads the pinned version from ui/package.json's packageManager field
+      # (pnpm@10.34.5) rather than naming a version here that could drift from it.
+      # package_json_file must be given explicitly: the action defaults to the repo
+      # root, and there is no package.json there -- this is a single-app repo with the
+      # app in a subdirectory.
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ui/package.json
 
       - name: Set up Node
         uses: actions/setup-node@v4
