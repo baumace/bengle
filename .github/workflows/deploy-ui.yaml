@@ -20,165 +20,100 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RESOURCE_GROUP: rg-bengle
-  CONTAINER_APP: ca-bengle-ui
-  IMAGE_REPO: baumace/bengle-ui
-  # Compiled into the static export at build time, so it cannot be a runtime setting.
-  # Changing this requires a rebuild and redeploy of the UI, not just an app restart.
+  # Compiled into the static export at build time, because `output: 'export'` inlines
+  # NEXT_PUBLIC_* into the generated JavaScript. It cannot be a runtime setting, so
+  # changing it requires a rebuild and redeploy -- not a restart.
+  #
+  # Still the container app hostname. It becomes https://bengle-api.acebaum.com only
+  # once that custom domain is bound and resolving.
   API_BASE_URL: https://ca-bengle-api.bravecliff-f51f7703.eastus2.azurecontainerapps.io
 
+  # The Static Web App's Azure-generated hostname, for the smoke test. Hardcoded
+  # deliberately: if the resource is ever recreated this value goes stale and the smoke
+  # test fails loudly, which is the behaviour we want. `terraform output
+  # ui_static_web_app_hostname` is the cross-check.
+  SWA_HOSTNAME: ambitious-flower-06f77980f.4.azurestaticapps.net
+
 jobs:
-  build-and-push:
+  # One job rather than the old build/deploy split. The Static Web Apps action uploads
+  # from the runner's own filesystem, so there is no artifact to hand between jobs --
+  # and no DockerHub step at all any more, since nothing is containerized here.
+  build-and-deploy:
     runs-on: ubuntu-latest
-    if: github.event_name == 'push'
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Compute image reference
-        id: meta
-        run: echo "image=docker.io/${IMAGE_REPO}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to DockerHub
-        uses: docker/login-action@v3
+      # Reads the pinned version from ui/package.json's packageManager field
+      # (pnpm@10.34.5) rather than naming a version here that could drift from it.
+      # package_json_file must be given explicitly: the action defaults to the repo
+      # root, and there is no package.json there -- this is a single-app repo with the
+      # app in a subdirectory.
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          package_json_file: ui/package.json
 
-      # SHA-tagged for the same reason as the API: an identical ":latest" reference
-      # produces an identical app template, which Container Apps dedupes into no new
-      # revision at all.
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+      - name: Set up Node
+        uses: actions/setup-node@v4
         with:
-          context: ./ui
-          file: ./ui/Dockerfile
-          push: true
-          build-args: |
-            NEXT_PUBLIC_API_BASE_URL=${{ env.API_BASE_URL }}
-          tags: |
-            ${{ steps.meta.outputs.image }}
-            docker.io/${{ env.IMAGE_REPO }}:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
 
-  build-only:
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Install dependencies
+        working-directory: ui
+        run: pnpm install --frozen-lockfile
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - name: Build static export
+        working-directory: ui
+        env:
+          NEXT_PUBLIC_API_BASE_URL: ${{ env.API_BASE_URL }}
+        run: pnpm build
 
-      - name: Build Docker image (no push)
-        uses: docker/build-push-action@v5
-        with:
-          context: ./ui
-          file: ./ui/Dockerfile
-          push: false
-          build-args: |
-            NEXT_PUBLIC_API_BASE_URL=${{ env.API_BASE_URL }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-  deploy:
-    runs-on: ubuntu-latest
-    needs: build-and-push
-    if: github.event_name == 'push'
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - name: Log in to Azure via OIDC
-        uses: azure/login@v2
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-
-      # The image reference is recomputed here rather than read from
-      # needs.build-and-push.outputs. A job output is one more thing that can arrive
-      # empty, and an empty --image makes `az containerapp update` a *successful*
-      # no-op -- indistinguishable from a real deploy unless something checks.
-      # GITHUB_SHA is always present, so deriving the tag locally removes that
-      # failure mode entirely.
-      - name: Deploy new image to Container App
+      # An unset or empty build-time value does not fail the build -- it produces a
+      # bundle that calls a broken relative URL, and the site looks fine until the
+      # first API request. Asserting the hostname is actually present in the output
+      # turns that silent class of failure into a red build.
+      - name: Verify the API hostname was baked into the bundle
         run: |
           set -euo pipefail
-          IMAGE="docker.io/${IMAGE_REPO}:${GITHUB_SHA}"
-          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          host=$(printf '%s' "$API_BASE_URL" | sed -E 's#^https?://##; s#/.*$##')
+          echo "looking for: $host"
+          if ! grep -rqF "$host" ui/out; then
+            echo "::error::'$host' is absent from ui/out -- NEXT_PUBLIC_API_BASE_URL did not reach the build."
+            exit 1
+          fi
+          echo "API hostname is present in the build output."
 
-          BEFORE=$(az containerapp show -n "$CONTAINER_APP" -g "$RESOURCE_GROUP" \
-            --query "properties.latestRevisionName" -o tsv)
-          echo "BEFORE_REVISION=$BEFORE" >> "$GITHUB_ENV"
-          echo "revision before deploy: $BEFORE"
+      # PRs stop here: the build above is the check that they compile. Preview
+      # environments are disabled on the Static Web App, so there is nothing to deploy
+      # or tear down per PR.
+      - name: Deploy to Static Web Apps
+        if: github.event_name == 'push'
+        uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
+          action: upload
+          # With skip_app_build, app_location is the directory to upload rather than
+          # the source to build, and output_location must be empty.
+          app_location: "ui/out"
+          output_location: ""
+          skip_app_build: true
+          skip_api_build: true
 
-          az containerapp update \
-            --name "$CONTAINER_APP" \
-            --resource-group "$RESOURCE_GROUP" \
-            --image "$IMAGE" \
-            --output none
-          echo "requested image: $IMAGE"
-
-      # Asserts the deploy actually changed something. The previous version only
-      # checked that the latest revision was Provisioned, which passes trivially when
-      # no new revision was created -- it could not distinguish a deploy from a no-op,
-      # and reported success for a deploy that did nothing. Comparing both the revision
-      # name and the running image against what was requested is what makes a silent
-      # no-op fail the build instead of passing it.
-      - name: Verify a new revision was created with the requested image
+      # No cold start to wait out here, unlike the container app -- but the upload is
+      # asynchronous on Azure's side, so the first request can still land before the
+      # new content is live.
+      - name: Smoke test root
+        if: github.event_name == 'push'
         run: |
           set -euo pipefail
-          AFTER=$(az containerapp show -n "$CONTAINER_APP" -g "$RESOURCE_GROUP" \
-            --query "properties.latestRevisionName" -o tsv)
-          RUNNING=$(az containerapp show -n "$CONTAINER_APP" -g "$RESOURCE_GROUP" \
-            --query "properties.template.containers[0].image" -o tsv)
-          echo "revision after deploy: $AFTER"
-          echo "image after deploy:    $RUNNING"
-
-          if [ "$AFTER" = "$BEFORE_REVISION" ]; then
-            echo "::error::No new revision created -- still $AFTER. The update was a no-op."
-            exit 1
-          fi
-          if [ "$RUNNING" != "$IMAGE" ]; then
-            echo "::error::Running image is '$RUNNING' but '$IMAGE' was requested."
-            exit 1
-          fi
-
-          # az containerapp update returns when the control plane accepts the change,
-          # not when the revision is actually running.
-          for attempt in $(seq 1 30); do
-            state=$(az containerapp revision show -n "$CONTAINER_APP" -g "$RESOURCE_GROUP" \
-              --revision "$AFTER" --query "properties.provisioningState" -o tsv)
-            echo "attempt $attempt: $state"
-            case "$state" in
-              Provisioned) echo "Revision $AFTER provisioned."; exit 0 ;;
-              Failed|Degraded) echo "::error::Revision $AFTER ended in state $state"; exit 1 ;;
-            esac
+          for attempt in $(seq 1 10); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "https://${SWA_HOSTNAME}/" || echo "000")
+            echo "attempt $attempt: HTTP $code"
+            [ "$code" = "200" ] && { echo "UI is serving from Static Web Apps."; exit 0; }
             sleep 10
           done
-          echo "::error::Revision $AFTER did not provision within 5 minutes"
-          exit 1
-
-      # The UI is a static export served by `serve`, so there is no dependency to
-      # check -- a 200 on the document root is the whole health story.
-      - name: Smoke test root
-        run: |
-          fqdn=$(az containerapp show \
-            --name "$CONTAINER_APP" \
-            --resource-group "$RESOURCE_GROUP" \
-            --query "properties.configuration.ingress.fqdn" -o tsv)
-
-          for attempt in $(seq 1 10); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "https://${fqdn}/" || echo "000")
-            echo "attempt $attempt: HTTP $code"
-            [ "$code" = "200" ] && { echo "UI is serving."; exit 0; }
-            sleep 15
-          done
-          echo "::error::UI root never returned 200"
+          echo "::error::https://${SWA_HOSTNAME}/ never returned 200"
           exit 1
