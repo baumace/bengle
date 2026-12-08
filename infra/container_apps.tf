@@ -32,6 +32,19 @@ locals {
   # stay correct if the environment is ever recreated with a new domain suffix.
   api_fqdn = "ca-bengle-api.${azurerm_container_app_environment.bengle.default_domain}"
   ui_fqdn  = "ca-bengle-ui.${azurerm_container_app_environment.bengle.default_domain}"
+
+  # The API reads Cors__AllowedOrigins as one comma-separated string and splits it in
+  # Program.cs, so this is a single env var rather than the Cors__AllowedOrigins__0,
+  # __1 indexed form .NET would need to bind a real array.
+  #
+  # Both the Static Web App and the old container app are listed during the migration:
+  # the UI is served from Static Web Apps, but ca-bengle-ui is still running and still
+  # reachable until it is retired. Dropping its origin early would break it while it
+  # is still the hostname DNS has not yet moved away from.
+  cors_allowed_origins = [
+    "https://${azurerm_static_web_app.ui.default_host_name}",
+    "https://${local.ui_fqdn}",
+  ]
 }
 
 resource "azurerm_container_app" "api" {
@@ -85,7 +98,7 @@ resource "azurerm_container_app" "api" {
       # binds to Configuration["Cosmos:Endpoint"]. A single underscore would not bind.
       env {
         name  = "Cors__AllowedOrigins"
-        value = "https://${local.ui_fqdn}"
+        value = join(",", local.cors_allowed_origins)
       }
 
       # HTTP probes against the two health endpoints, replacing the TCP probes Azure
