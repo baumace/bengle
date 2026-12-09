@@ -100,7 +100,6 @@ jobs:
           app_location: "ui/out"
           output_location: ""
           skip_app_build: true
-          skip_api_build: true
 
       # No cold start to wait out here, unlike the container app -- but the upload is
       # asynchronous on Azure's side, so the first request can still land before the
