@@ -21,6 +21,22 @@ Then set `storage_account_name` in `versions.tf` and:
 terraform init
 ```
 
+## Credentials
+
+Azure comes from the signed-in `az` principal. DNS does not: the records in `dns.tf`
+live in the `acebaum.com` zone at Cloudflare, and the Cloudflare provider reads its
+token from the environment.
+
+```sh
+set -a; . ~/.config/cloudflare.env; set +a   # exports CLOUDFLARE_API_TOKEN
+terraform plan
+```
+
+The token is scoped to `Zone : DNS : Edit` on `acebaum.com` alone. It is read from the
+environment rather than passed as a Terraform variable so that it never lands in a
+committed `tfvars` file and never lands in state -- provider configuration is not
+persisted. Without it, `plan` fails on Cloudflare authentication.
+
 ## Adopting the existing resources
 
 Everything here was originally created in the Azure Portal. `imports.tf` holds
