@@ -31,3 +31,21 @@ variable "budget_contact_emails" {
   type        = list(string)
   default     = ["baumjay@proton.me"]
 }
+
+# The apex of the domain every public hostname here hangs off. A variable rather than
+# a literal so the hostnames below read as `bengle.${var.root_domain}` -- which makes
+# the one-label naming rule visible in the code instead of buried in a string.
+variable "root_domain" {
+  description = "Apex domain hosting the public hostnames (registrar and DNS both Cloudflare)."
+  type        = string
+  default     = "acebaum.com"
+}
+
+# Safe to commit: a zone id is an identifier, not a credential. It names which zone to
+# write to and grants nothing on its own -- the Cloudflare API token does that, and it
+# is read from the environment instead (see versions.tf).
+variable "cloudflare_zone_id" {
+  description = "Cloudflare zone id for var.root_domain."
+  type        = string
+  default     = "b9b3d57504247c12ab5e66dbb8401849"
+}

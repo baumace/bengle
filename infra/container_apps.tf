@@ -37,11 +37,19 @@ locals {
   # Program.cs, so this is a single env var rather than the Cors__AllowedOrigins__0,
   # __1 indexed form .NET would need to bind a real array.
   #
-  # Both the Static Web App and the old container app are listed during the migration:
-  # the UI is served from Static Web Apps, but ca-bengle-ui is still running and still
-  # reachable until it is retired. Dropping its origin early would break it while it
-  # is still the hostname DNS has not yet moved away from.
+  # Three origins during the migration, which is two more than the end state wants.
+  # A browser sends whatever hostname the page was loaded from, so every hostname the
+  # UI can still be reached at has to be listed or its fetches fail CORS -- and a CORS
+  # failure looks like an empty page, not an error.
+  #
+  # The custom domain is listed before it resolves, on purpose. Allowing an origin that
+  # cannot yet send a request costs nothing, whereas moving DNS first would break every
+  # fetch for as long as it took to notice and apply.
+  #
+  # Both Azure-generated hostnames come off this list once bengle.acebaum.com is
+  # verified serving and ca-bengle-ui is retired.
   cors_allowed_origins = [
+    "https://bengle.${var.root_domain}",
     "https://${azurerm_static_web_app.ui.default_host_name}",
     "https://${local.ui_fqdn}",
   ]
