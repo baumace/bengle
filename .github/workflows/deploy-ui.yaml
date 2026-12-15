@@ -24,15 +24,22 @@ env:
   # NEXT_PUBLIC_* into the generated JavaScript. It cannot be a runtime setting, so
   # changing it requires a rebuild and redeploy -- not a restart.
   #
-  # Still the container app hostname. It becomes https://bengle-api.acebaum.com only
-  # once that custom domain is bound and resolving.
-  API_BASE_URL: https://ca-bengle-api.bravecliff-f51f7703.eastus2.azurecontainerapps.io
+  # The custom domain, as of the cutover. Verified serving over HTTPS with an Azure
+  # managed certificate (DigiCert/GeoTrust, valid to 2027-06-15) before this swap --
+  # baking in a hostname that does not resolve would ship a UI that cannot reach its
+  # API, and no build-time check could catch it.
+  API_BASE_URL: https://bengle-api.acebaum.com
 
   # The Static Web App's Azure-generated hostname, for the smoke test. Hardcoded
   # deliberately: if the resource is ever recreated this value goes stale and the smoke
   # test fails loudly, which is the behaviour we want. `terraform output
   # ui_static_web_app_hostname` is the cross-check.
   SWA_HOSTNAME: ambitious-flower-06f77980f.4.azurestaticapps.net
+
+  # The hostname real users type. Smoke-tested alongside SWA_HOSTNAME rather than
+  # instead of it, so the two failure modes stay distinguishable: if only this one
+  # fails the deploy worked and DNS, the binding or the certificate did not.
+  PUBLIC_HOSTNAME: bengle.acebaum.com
 
 jobs:
   # One job rather than the old build/deploy split. The Static Web Apps action uploads
@@ -108,11 +115,33 @@ jobs:
         if: github.event_name == 'push'
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 10); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "https://${SWA_HOSTNAME}/" || echo "000")
-            echo "attempt $attempt: HTTP $code"
-            [ "$code" = "200" ] && { echo "UI is serving from Static Web Apps."; exit 0; }
-            sleep 10
-          done
-          echo "::error::https://${SWA_HOSTNAME}/ never returned 200"
-          exit 1
+          probe() {
+            for attempt in $(seq 1 10); do
+              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "https://$1/" || echo "000")
+              echo "  $1 attempt $attempt: HTTP $code"
+              [ "$code" = "200" ] && return 0
+              sleep 10
+            done
+            return 1
+          }
+
+          # Azure's own hostname first: it proves the upload itself landed, with no
+          # DNS, certificate or domain binding in the path to confuse the diagnosis.
+          echo "Origin (deploy target):"
+          probe "$SWA_HOSTNAME" || { echo "::error::https://${SWA_HOSTNAME}/ never returned 200 -- the deploy did not land."; exit 1; }
+
+          # Then the hostname users actually visit. Reaching this point means the files
+          # are published, so a failure here is routing, not deployment.
+          echo "Public hostname:"
+          probe "$PUBLIC_HOSTNAME" || { echo "::error::https://${PUBLIC_HOSTNAME}/ never returned 200 -- files are published, so suspect DNS, the custom domain binding or the certificate."; exit 1; }
+
+          # The API hostname is compiled into the bundle, so a UI that builds and
+          # serves perfectly is still broken if this name does not answer. Checked here
+          # because it is the one failure the build cannot detect.
+          api_host=$(printf '%s' "$API_BASE_URL" | sed -E 's#^https?://##; s#/.*$##')
+          echo "API hostname (${api_host}):"
+          api_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 90 "https://${api_host}/healthz" || echo "000")
+          echo "  /healthz: HTTP $api_code"
+          [ "$api_code" = "200" ] || { echo "::error::https://${api_host}/healthz returned ${api_code} -- the UI is serving but its API hostname does not answer."; exit 1; }
+
+          echo "UI is serving from Static Web Apps on both hostnames, and its API answers."
