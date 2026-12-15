@@ -139,6 +139,34 @@ resource "azurerm_container_app_custom_domain" "api" {
   ]
 }
 
+# The free Azure-issued certificate for bengle-api.acebaum.com.
+#
+# This is a separate resource, created *after* the binding above, and the ordering is
+# forced rather than stylistic. The certificate cannot validate a domain the app does
+# not yet claim, and the binding cannot reference a certificate that does not yet
+# exist -- wiring them to each other directly is a dependency cycle Terraform rejects.
+# So the binding is created bare, this certificate is issued against it, and Azure
+# fills the binding's certificate fields in afterwards. That write-back is precisely
+# what the binding's ignore_changes exists to absorb.
+#
+# Without this resource the hostname still binds, but with bindingType "Disabled" and
+# no certificate at all: HTTPS to the domain resets the connection. The custom domain
+# resource alone is not enough, which is easy to miss because the apply succeeds.
+resource "azurerm_container_app_environment_managed_certificate" "api" {
+  name                         = "mc-bengle-api"
+  container_app_environment_id = azurerm_container_app_environment.bengle.id
+  subject_name                 = "bengle-api.${var.root_domain}"
+
+  # CNAME, not the "HTTP" default. HTTP validation serves a challenge over plain HTTP
+  # at the domain, but this app sets allow_insecure_connections = false, so port 80
+  # redirects to an HTTPS endpoint that has no certificate yet -- the validation would
+  # be defeated by the very thing it is trying to fix. CNAME validation reads the DNS
+  # record instead, which already exists and already points at the app.
+  domain_control_validation = "CNAME"
+
+  depends_on = [azurerm_container_app_custom_domain.api]
+}
+
 output "ui_custom_domain_url" {
   description = "Public URL for the UI once DNS and the certificate are live."
   value       = "https://${azurerm_static_web_app_custom_domain.ui.domain_name}"
